@@ -164,6 +164,33 @@ forget_workshop_record() {
     ' "${acf}" >"${acf}.tmp" && mv "${acf}.tmp" "${acf}"
 }
 
+# workshop_record_size ITEM — the item's size in bytes as the data volume's
+# manifest records it (WorkshopItemsInstalled), or nothing when it has no record.
+workshop_record_size() {
+    local acf="${INSTALL_DIR}/steamapps/workshop/appworkshop_${WORKSHOP_APP_ID}.acf"
+    [ -f "${acf}" ] || return 0
+    ID="$1" awk -F'"' '
+        /"WorkshopItemsInstalled"/ { f = 1 }
+        /"WorkshopItemDetails"/ { f = 0 }
+        f && NF == 3 && $2 ~ /^[0-9]+$/ { id = $2 }
+        f && id == ENVIRON["ID"] && $2 == "size" { print $4; exit }
+    ' "${acf}"
+}
+
+# workshop_item_clean ITEM — true when the item's folder in the data volume holds
+# exactly what Steam's manifest says (same total bytes). steamcmd only deletes
+# files a newer version dropped when it knows the version that was there, so a
+# folder written outside it (copied, or by an older download) keeps leftovers:
+# the game server then offers files players don't have ("File doesn't exist on
+# the client").
+workshop_item_clean() {
+    local dir="${INSTALL_DIR}/${WORKSHOP_INSTALL_PATH}/$1" want have
+    want="$(workshop_record_size "$1")"
+    [ -n "${want}" ] || return 1
+    have="$(find "${dir}" -type f -printf '%s\n' 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')"
+    [ "${have}" = "${want}" ]
+}
+
 # reset_workshop_item ITEM — drop steamcmd's cached copy and partial download of
 # one item so the next attempt starts clean. A download that keeps ending in
 # "failed (Failure)" (not Timeout) usually has a corrupt partial state that
@@ -224,12 +251,17 @@ run_workshop_download() {
         STEAM_ROOTS=("${INSTALL_DIR}" "${STEAM_ROOTS[@]}")
         log "downloading straight into ${INSTALL_DIR} (the game's own workshop library)"
         # An entry for an item whose folder is gone (mod removed in the panel)
-        # would make steamcmd report it current without fetching anything.
+        # would make steamcmd report it current without fetching anything. A
+        # folder without an entry was written outside steamcmd: it can't tell
+        # which of those files are stale, so it starts that item from scratch.
         local dir
         for id in "${pending[@]}"; do
             dir="${INSTALL_DIR}/${WORKSHOP_INSTALL_PATH}/${id}"
             if [ ! -d "${dir}" ] || [ -z "$(find "${dir}" -type f -print -quit)" ]; then
                 forget_workshop_record "${id}"
+            elif [ -z "$(workshop_record_size "${id}")" ]; then
+                log "item ${id}: folder has no install record — downloading it clean"
+                rm -rf "${dir}"
             fi
         done
     fi
@@ -261,7 +293,14 @@ run_workshop_download() {
         set -e
         local still=()
         for id in "${pending[@]}"; do
-            if grep -q "Success. Downloaded item ${id}" "${out}"; then
+            if grep -q "Success. Downloaded item ${id}" "${out}" \
+                && workshop_native && ! workshop_item_clean "${id}"; then
+                # Leftovers from an older version (or a copy): start it clean.
+                still+=("${id}")
+                reason["${id}"]="files on disk did not match Steam's manifest"
+                log "item ${id}: files on disk don't match Steam's manifest — downloading it clean"
+                reset_workshop_item "${id}"
+            elif grep -q "Success. Downloaded item ${id}" "${out}"; then
                 install_workshop_item "${id}" || failed=$((failed + 1))
             else
                 still+=("${id}")

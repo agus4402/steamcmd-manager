@@ -140,6 +140,11 @@ How it works:
   Steam client the items are installed. Without that record, a game that downloads
   `WorkshopItems` itself (Project Zomboid) downloads every copied mod again at its
   first start. Use this layout for any game that fetches workshop items on its own.
+  steamcmd only prunes files a new version dropped when that record knows the old
+  version, so a folder with no record is wiped before downloading, and after each
+  download the folder's total bytes must equal the record's `size` (otherwise the
+  item is wiped and downloaded again). Leftover files make Project Zomboid reject
+  players with "File doesn't exist on the client".
 - The panel only **downloads** items into place. **Wiring them into the game is
   game-specific** and not automatic — document in a comment how the server loads them
   (e.g. Project Zomboid's `.ini` `WorkshopItems=`/`Mods=`, a `-mod` launch flag, etc.).
