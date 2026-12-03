@@ -123,6 +123,8 @@ class AutoUpdateOut(BaseModel):
 class SyncResult(BaseModel):
     restored: int
     missing: int
+    # Mods whose files on disk are older than the Workshop (or of unknown version).
+    outdated: int = 0
     on_disk: int
 
 

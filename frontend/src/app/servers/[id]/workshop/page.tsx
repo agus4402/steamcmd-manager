@@ -206,7 +206,7 @@ export default function ServerWorkshopPage() {
     try {
       const res = await api.syncMods(server.id);
       toast.success(
-        `Sync complete — ${res.restored} restored, ${res.missing} missing of ${res.on_disk} on disk`,
+        `Sync complete — ${res.restored} restored, ${res.missing} missing, ${res.outdated} need an update (${res.on_disk} on disk)`,
       );
       await mutate();
     } catch (e) {

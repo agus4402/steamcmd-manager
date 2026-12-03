@@ -158,6 +158,7 @@ export type AutoUpdateMode = "disabled" | "15min" | "daily" | "weekly" | "startu
 export interface SyncResult {
   restored: number;
   missing: number;
+  outdated: number;
   on_disk: number;
 }
 

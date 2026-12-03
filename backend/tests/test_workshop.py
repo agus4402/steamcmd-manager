@@ -462,3 +462,128 @@ def test_batch_records_every_mod_even_if_one_fails(monkeypatch):
 
     asyncio.run(ws._download_batch("s", ["m1", "m2", "m3", "m4"]))
     assert finished == ["m1", "m2", "m3", "m4"]
+
+
+# -- sync takes installed versions from Steam's install record -------------------
+
+_ACF = """
+"AppWorkshop"
+{
+	"appid"		"108600"
+	"WorkshopItemsInstalled"
+	{
+		"111"
+		{
+			"size"		"10"
+			"timeupdated"		"1794832156"
+			"manifest"		"6733935479255935738"
+		}
+		"222"
+		{
+			"size"		"20"
+			"timeupdated"		"1700000000"
+			"manifest"		"1"
+		}
+	}
+	"WorkshopItemDetails"
+	{
+		"222"
+		{
+			"manifest"		"1"
+			"timeupdated"		"1800000000"
+			"latest_timeupdated"		"1800000000"
+		}
+	}
+}
+"""
+
+
+def _utc(ts: int):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+
+def test_parse_installed_versions_reads_only_installed_block():
+    assert ws.parse_installed_versions(_ACF) == {"111": _utc(1794832156), "222": _utc(1700000000)}
+
+
+def test_parse_installed_versions_garbage():
+    assert ws.parse_installed_versions("") == {}
+    assert ws.parse_installed_versions('"AppWorkshop" { "WorkshopItemsInstalled" {') == {}
+
+
+class _SyncSession:
+    def __init__(self):
+        self.added: list = []
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    async def commit(self):
+        pass
+
+
+def _sync(monkeypatch, *, on_disk, acf, tracked, remote):
+    from types import SimpleNamespace
+
+    from app.models.workshop_mod import WorkshopMod
+    from app.workshop.base import ModSummary
+
+    class _Provider:
+        async def get_summaries(self, ids):
+            return [ModSummary(item_id=i, title=f"t{i}", time_updated=remote[i]) for i in ids]
+
+    monkeypatch.setattr(ws, "get_provider", lambda *_: _Provider())
+    monkeypatch.setattr(ws.orchestrator, "list_workshop_items", lambda *_: on_disk)
+    monkeypatch.setattr(
+        ws.orchestrator, "read_file", lambda *_: None if acf is None else (acf.encode(), 0)
+    )
+
+    async def fake_list(_session, _server_id):
+        return tracked
+
+    monkeypatch.setattr(ws, "list_mods", fake_list)
+    server = SimpleNamespace(id="srv", workshop_app_id=108600, template_id="project_zomboid")
+    session = _SyncSession()
+    result = asyncio.run(ws.sync_mods(session, server))
+    return result, {m.item_id: m for m in session.added}, WorkshopMod
+
+
+def test_sync_new_items_use_version_on_disk(monkeypatch):
+    remote = {"111": _utc(1794832156), "222": _utc(1800000000), "333": _utc(1800000000)}
+    result, added, _ = _sync(
+        monkeypatch, on_disk=["111", "222", "333"], acf=_ACF, tracked=[], remote=remote
+    )
+    # 111 is current; 222 is an old copy; 333 has no record (version unknown).
+    assert added["111"].status == "installed"
+    assert added["111"].installed_time_updated == _utc(1794832156)
+    assert added["222"].status == "update_available"
+    assert added["222"].installed_time_updated == _utc(1700000000)
+    assert added["333"].status == "update_available"
+    assert added["333"].installed_time_updated is None
+    assert result == {"restored": 3, "missing": 0, "outdated": 2, "on_disk": 3}
+
+
+def test_sync_corrects_tracked_versions(monkeypatch):
+    from app.models.workshop_mod import WorkshopMod
+
+    stale = WorkshopMod(
+        server_id="srv",
+        item_id="222",
+        status="installed",
+        time_updated_remote=_utc(1800000000),
+        installed_time_updated=_utc(1800000000),  # recorded by guesswork
+    )
+    result, _, _ = _sync(monkeypatch, on_disk=["222"], acf=_ACF, tracked=[stale], remote={})
+    assert stale.status == "update_available"
+    assert stale.installed_time_updated == _utc(1700000000)
+    assert result["outdated"] == 1
+
+
+def test_sync_without_manifest_marks_new_items_unknown(monkeypatch):
+    result, added, _ = _sync(
+        monkeypatch, on_disk=["111"], acf=None, tracked=[], remote={"111": _utc(1794832156)}
+    )
+    assert added["111"].status == "update_available"
+    assert result["outdated"] == 1

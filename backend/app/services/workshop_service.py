@@ -866,9 +866,75 @@ async def run_auto_update(server_id: str, *, restart: bool = True) -> int:
 # -- sync ---------------------------------------------------------------------
 
 
+_VDF_TOKEN_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|([{}])')
+
+
+def parse_installed_versions(acf: str) -> dict[str, datetime]:
+    """Item id → installed version (its ``timeupdated``) from the
+    ``WorkshopItemsInstalled`` block of Steam's appworkshop_<app>.acf."""
+    out: dict[str, datetime] = {}
+    stack: list[str] = []
+    key: str | None = None
+    for m in _VDF_TOKEN_RE.finditer(acf):
+        text, brace = m.group(1), m.group(2)
+        if brace == "{":
+            stack.append(key or "")
+            key = None
+        elif brace == "}":
+            if stack:
+                stack.pop()
+            key = None
+        elif key is None:
+            key = text
+        else:
+            # AppWorkshop > WorkshopItemsInstalled > <item id> > "timeupdated"
+            if (
+                key == "timeupdated"
+                and len(stack) == 3
+                and stack[1] == "WorkshopItemsInstalled"
+                and text.isdigit()
+                and int(text) > 0
+            ):
+                out[stack[2]] = datetime.fromtimestamp(int(text), tz=timezone.utc)
+            key = None
+    return out
+
+
+async def _installed_versions(server: Server) -> dict[str, datetime]:
+    """What is really on disk, per item, when the game keeps its items in Steam's
+    own layout (steamapps/workshop/content/<app>): Steam's install record sits
+    next to them. Other layouts have no record → {} (version unknown)."""
+    app_id = server.workshop_app_id
+    if _install_path_for(server) != f"steamapps/workshop/content/{app_id}":
+        return {}
+    try:
+        result = await run_in_threadpool(
+            orchestrator.read_file, server.id, f"steamapps/workshop/appworkshop_{app_id}.acf"
+        )
+    except DockerError as exc:
+        logger.info("could not read the workshop manifest of %s: %s", server.id, exc)
+        return {}
+    if result is None:
+        return {}
+    return parse_installed_versions(result[0].decode("utf-8", errors="replace"))
+
+
+def _reconcile_version(mod: WorkshopMod, installed: datetime | None) -> bool:
+    """Set the mod's installed version to what is on disk and flag it outdated
+    when Steam has something newer, or when the version on disk is unknown.
+    Returns True when the mod needs an update."""
+    mod.installed_time_updated = installed
+    remote = mod.time_updated_remote
+    outdated = installed is None or (remote is not None and remote > installed)
+    mod.status = "update_available" if outdated else "installed"
+    return outdated
+
+
 async def sync_mods(session: AsyncSession, server: Server) -> dict[str, int]:
     """Reconcile DB rows against what's actually on disk: create rows for items
-    found on disk but not tracked, and flag tracked rows whose files are gone."""
+    found on disk but not tracked, flag tracked rows whose files are gone, and
+    take each mod's installed version from Steam's install record (not from the
+    Workshop's current version: an old folder is not up to date)."""
     if server.workshop_app_id is None:
         raise WorkshopError("this game does not support Steam Workshop")
     try:
@@ -879,13 +945,15 @@ async def sync_mods(session: AsyncSession, server: Server) -> dict[str, int]:
         )
     except DockerError as exc:
         raise WorkshopError(str(exc)) from exc
+    versions = await _installed_versions(server)
 
     rows = await list_mods(session, server.id)
     tracked = {m.item_id: m for m in rows}
 
     restored = 0
     missing = 0
-    # Items on disk we don't know about -> create installed rows (hydrate later).
+    outdated = 0
+    # Items on disk we don't know about -> create rows (hydrate later).
     new_ids = [iid for iid in on_disk if iid not in tracked]
     summaries: dict[str, ModSummary] = {}
     if new_ids:
@@ -898,16 +966,26 @@ async def sync_mods(session: AsyncSession, server: Server) -> dict[str, int]:
         s = summaries.get(iid)
         if s is not None:
             _apply_summary(mod, s)
-            mod.installed_time_updated = s.time_updated
+        outdated += _reconcile_version(mod, versions.get(iid))
         session.add(mod)
         restored += 1
 
-    # Tracked-but-installed rows whose files vanished -> flag as error.
     for m in rows:
-        if m.status in ("installed", "update_available") and m.item_id not in on_disk:
+        if m.status not in ("installed", "update_available"):
+            continue
+        if m.item_id not in on_disk:
+            # Tracked-but-installed rows whose files vanished -> flag as error.
             m.status = "error"
             m.error_message = "files missing on disk (removed outside the panel)"
             missing += 1
+        elif m.item_id in versions:
+            # Steam's record is the truth: fix versions recorded by guesswork.
+            outdated += _reconcile_version(m, versions[m.item_id])
 
     await session.commit()
-    return {"restored": restored, "missing": missing, "on_disk": len(on_disk)}
+    return {
+        "restored": restored,
+        "missing": missing,
+        "outdated": outdated,
+        "on_disk": len(on_disk),
+    }
