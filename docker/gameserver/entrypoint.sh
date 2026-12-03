@@ -187,7 +187,8 @@ workshop_item_clean() {
     local dir="${INSTALL_DIR}/${WORKSHOP_INSTALL_PATH}/$1" want have
     want="$(workshop_record_size "$1")"
     [ -n "${want}" ] || return 1
-    have="$(find "${dir}" -type f -printf '%s\n' 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')"
+    # printf, not print: Debian's awk (mawk) prints sums past 2^31 as 2.35992e+09.
+    have="$(find "${dir}" -type f -printf '%s\n' 2>/dev/null | awk '{ s += $1 } END { printf "%.0f\n", s }')"
     [ "${have}" = "${want}" ]
 }
 
@@ -280,6 +281,7 @@ run_workshop_download() {
     local manifest_reset=0
     declare -A reason=()
     declare -A hard_fails=()
+    declare -A recleaned=()
     while [ "${#pending[@]}" -gt 0 ] && [ "${attempt}" -le "${max_attempts}" ]; do
         log "steamcmd attempt ${attempt}/${max_attempts} for ${#pending[@]} item(s)"
         local cmd_args=()
@@ -294,13 +296,19 @@ run_workshop_download() {
         local still=()
         for id in "${pending[@]}"; do
             if grep -q "Success. Downloaded item ${id}" "${out}" \
-                && workshop_native && ! workshop_item_clean "${id}"; then
-                # Leftovers from an older version (or a copy): start it clean.
+                && workshop_native && [ -z "${recleaned[${id}]:-}" ] \
+                && ! workshop_item_clean "${id}"; then
+                # Leftovers from an older version (or a copy): start it clean,
+                # once. A clean download is what Steam has, whatever the check says.
+                recleaned["${id}"]=1
                 still+=("${id}")
                 reason["${id}"]="files on disk did not match Steam's manifest"
                 log "item ${id}: files on disk don't match Steam's manifest — downloading it clean"
                 reset_workshop_item "${id}"
             elif grep -q "Success. Downloaded item ${id}" "${out}"; then
+                if [ -n "${recleaned[${id}]:-}" ] && ! workshop_item_clean "${id}"; then
+                    log "item ${id}: still differs from the manifest after a clean download; keeping it"
+                fi
                 install_workshop_item "${id}" || failed=$((failed + 1))
             else
                 still+=("${id}")
